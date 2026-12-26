@@ -4,10 +4,10 @@ from sklearn.linear_model import ElasticNet
 from sklearn.metrics import r2_score
 from joblib import Parallel, delayed
 from numba import jit
+from tqdm import trange
 import pandas as pd
 import numpy as np
 import scipy as sp
-import progressbar
 import warnings
 import time
 
@@ -1293,63 +1293,77 @@ def _prep_input(X, y=None, indices=None):
             total number of characteristics
     """
 
-    # Check panel input
     if X is None:
-        raise ValueError('Must pass panel input data.')
-    else:
-        # remove panel rows containing missing obs
-        non_nan_ind = ~np.any(np.isnan(X), axis=1)
-        X = X[non_nan_ind]
-        if y is not None:
-            y = y[non_nan_ind]
+        raise ValueError("Must pass panel input data.")
 
-    # if data-frames passed, break out indices from data
-    if isinstance(X, pd.DataFrame) and not isinstance(y, pd.Series):
+    if isinstance(X, pd.DataFrame):
+        if isinstance(y, pd.Series) and not X.index.equals(y.index):
+            raise ValueError("X and y must have identical indices.")
+
         indices = X.index
         chars = X.columns
-        X = X.values
-    elif not isinstance(X, pd.DataFrame) and isinstance(y, pd.Series):
-        indices = y.index
-        y = y.values
-        chars = np.arange(X.shape[1])
-    elif isinstance(X, pd.DataFrame) and isinstance(y, pd.Series):
-        Xind = X.index
-        chars = X.columns
-        yind = y.index
-        X = X.values
-        y = y.values
-        if not np.array_equal(Xind, yind):
-            raise ValueError("If indices are provided with both X and y\
-                              they be the same")
-        indices = Xind
+        X = X.to_numpy(dtype=np.float64, na_value=np.nan)
     else:
+        X = np.asarray(X, dtype=np.float64)
+
+        if X.ndim != 2:
+            raise ValueError("X must be a two-dimensional array.")
+
         chars = np.arange(X.shape[1])
 
-    if indices is None:
-        raise ValueError("entity-time indices must be provided either\
-                          separately or as a MultiIndex with X/y")
+        if isinstance(y, pd.Series):
+            indices = y.index
 
-    # extract numpy array and labels from multiindex
+    if isinstance(y, pd.Series):
+        y = y.to_numpy(dtype=np.float64, na_value=np.nan)
+    elif y is not None:
+        y = np.asarray(y, dtype=np.float64)
+
+    if y is not None and y.shape != (len(X),):
+        raise ValueError("y must contain one value per row of X.")
+
     if isinstance(indices, pd.MultiIndex):
-        indices = indices.to_frame().values
-    ids = np.unique(indices[:, 0])
-    dates = np.unique(indices[:, 1])
-    indices[:,0] = np.unique(indices[:,0], return_inverse=True)[1]
-    indices[:,1] = np.unique(indices[:,1], return_inverse=True)[1]
+        if indices.nlevels != 2 or len(indices) != len(X):
+            raise ValueError(
+                "Expected one entity-time pair per row of X."
+            )
 
-    # init data dimensions
-    T = np.size(dates, axis=0)
-    N = np.size(ids, axis=0)
-    L = np.size(chars, axis=0)
+        raw_ids = indices.get_level_values(0).to_numpy()
+        raw_dates = indices.get_level_values(1).to_numpy()
+    else:
+        indices = np.asarray(indices)
 
-    # prep metadata
-    metad = {}
-    metad["dates"] = dates
-    metad["ids"] = ids
-    metad["chars"] = chars
-    metad["T"] = T
-    metad["N"] = N
-    metad["L"] = L
+        if indices.shape != (len(X), 2):
+            raise ValueError(
+                "Expected one entity-time pair per row of X."
+            )
+
+        raw_ids = indices[:, 0]
+        raw_dates = indices[:, 1]
+
+    non_nan_ind = ~np.isnan(X).any(axis=1)
+
+    X = X[non_nan_ind]
+    if y is not None:
+        y = y[non_nan_ind]
+
+    ids, id_codes = np.unique(
+        raw_ids[non_nan_ind], return_inverse=True
+    )
+    dates, date_codes = np.unique(
+        raw_dates[non_nan_ind], return_inverse=True
+    )
+
+    indices = np.column_stack((id_codes, date_codes))
+
+    metad = {
+        "dates": dates,
+        "ids": ids,
+        "chars": chars,
+        "T": len(dates),
+        "N": len(ids),
+        "L": len(chars),
+    }
 
     return X, y, indices, metad
 
@@ -1405,37 +1419,20 @@ def _build_portfolio(X, y, indices, metad):
     print('The panel dimensions are:')
     print('n_samples:', N, ', L:', L, ', T:', T)
 
-    bar = progressbar.ProgressBar(maxval=T,
-                                  widgets=[progressbar.Bar('=', '[', ']'),
-                                           ' ', progressbar.Percentage()])
-    bar.start()
-
-    # init portfolio outputs based on input type
-    if y is not None:
-        Q = np.full((L, T), np.nan)
-    else:
-        Q = None
+    Q = np.full((L, T), np.nan) if y is not None else None
     W = np.full((L, L, T), np.nan)
-    val_obs = np.full((T), np.nan)
+    val_obs = np.full(T, np.nan)
 
-    if y is None:
-        for t in range(T):
-            ixt = (indices[:, 1] == t)
-            val_obs[t] = np.sum(ixt)
-            W[:, :, t] = X[ixt, :].T.dot(X[ixt, :])/val_obs[t]
-            bar.update(t)
+    for t in trange(T):
+        ixt = indices[:, 1] == t
+        X_t = X[ixt, :]
+        val_obs[t] = X_t.shape[0]
 
-    else:
-        for t in range(T):
-            ixt = (indices[:, 1] == t)
-            val_obs[t] = np.sum(ixt)
-            Q[:, t] = X[ixt, :].T.dot(y[ixt])/val_obs[t]
-            W[:, :, t] = X[ixt, :].T.dot(X[ixt, :])/val_obs[t]
-            bar.update(t)
+        if y is not None:
+            Q[:, t] = X_t.T.dot(y[ixt]) / val_obs[t]
 
-    bar.finish()
+        W[:, :, t] = X_t.T.dot(X_t) / val_obs[t]
 
-    # return portfolio data
     return Q, W, val_obs
 
 

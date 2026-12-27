@@ -225,16 +225,11 @@ class InstrumentedPCA(BaseEstimator):
 
         # Store estimates
         if self.PSFcase:
-            date_ln = len(metad["dates"])
-            if self.intercept and self.has_PSF:
-                PSF = np.concatenate((PSF, np.ones((1, date_ln))),
-                                     axis=0)
-            elif self.intercept:
-                PSF = np.ones((1, date_ln))
+            # PSF already contains the intercept when requested.
             if Factors is not None:
                 Factors = np.concatenate((Factors, PSF), axis=0)
             else:
-                Factors = PSF
+                Factors = PSF.copy()
 
         self.Gamma, self.Factors = Gamma, Factors
 
@@ -1003,34 +998,55 @@ class InstrumentedPCA(BaseEstimator):
         if Gamma is not None:
             Gamma_Old = Gamma
         if Factors is not None:
-            Factors_Old = Factors
+            Factor_Old = Factors
 
         # Estimation Step
-        tol_current = 1
+        if (
+            not isinstance(self.max_iter, (int, np.integer))
+            or self.max_iter < 1
+        ):
+            raise ValueError("max_iter must be a positive integer.")
 
-        iter = 0
+        for step in range(self.max_iter):
+            Gamma_New, Factor_New = ALS_fit(
+                Gamma_Old,
+                *ALS_inputs,
+                PSF=PSF,
+                **kwargs,
+            )
 
-        while((iter <= self.max_iter) and (tol_current > self.iter_tol)):
+            tol_current = np.max(
+                np.abs(Gamma_New - Gamma_Old)
+            )
 
-            Gamma_New, Factor_New = ALS_fit(Gamma_Old, *ALS_inputs,
-                                            PSF=PSF, **kwargs)
+            if not self.PSFcase:
+                tol_current_F = np.max(
+                    np.abs(Factor_New - Factor_Old)
+                )
 
-            if self.PSFcase:
-                tol_current = np.max(np.abs(Gamma_New - Gamma_Old))
-            else:
-                tol_current_G = np.max(np.abs(Gamma_New - Gamma_Old))
-                tol_current_F = np.max(np.abs(Factor_New - Factor_Old))
-                tol_current = max(tol_current_G, tol_current_F)
+                tol_current = max(
+                    tol_current,
+                    tol_current_F,
+                )
 
-            # Update factors and loadings
             Factor_Old, Gamma_Old = Factor_New, Gamma_New
 
-            iter += 1
             if not quiet:
-                print('Step', iter, '- Aggregate Update:', tol_current)
+                print(
+                    'Step',
+                    step + 1,
+                    '- Aggregate Update:',
+                    tol_current,
+                )
 
-        if not quiet:
-            print('-- Convergence Reached --')
+            if tol_current <= self.iter_tol:
+                if not quiet:
+                    print('-- Convergence Reached --')
+
+                break
+        else:
+            if not quiet:
+                print('-- Maximum Iterations Reached --')
 
         return Gamma_New, Factor_New
 

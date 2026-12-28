@@ -26,7 +26,9 @@ class InstrumentedPCA(BaseEstimator):
         one factor estimated in addition to the pre-specified factor.
 
     intercept : boolean, default=False
-        Determines whether the model is estimated with or without an intercept
+        Include a constant factor with characteristic-dependent loadings.
+        Regularized estimation does not support a separate ElasticNet
+        scalar intercept (fit_intercept=True).
 
     max_iter : int, default=10000
         Maximum number of alternating least squares updates before the
@@ -182,13 +184,19 @@ class InstrumentedPCA(BaseEstimator):
         else:
             self.has_PSF = False
 
-        if self.has_PSF:
-            if np.size(PSF, axis=0) == self.n_factors:
-                print("""Note: The number of factors (n_factors) to be
-                      estimated matches the number of
-                      pre-specified factors. No additional factors
-                      will be estimated. To estimate additional
-                      factors increase n_factors.""")
+        quiet = kwargs.get("quiet", False)
+
+        if (
+            self.has_PSF
+            and not quiet
+            and np.size(PSF, axis=0) == self.n_factors
+        ):
+            print(
+                "Note: The number of factors (n_factors) "
+                "matches the number of pre-specified factors. "
+                "No additional factors will be estimated. "
+                "To estimate additional factors increase n_factors."
+            )
 
         #  Treating intercept as if was a prespecified factor
         if self.intercept:
@@ -211,10 +219,23 @@ class InstrumentedPCA(BaseEstimator):
         # only an intercept was passed.
         self.PSFcase = True if self.has_PSF or self.intercept else False
 
-        # store data
-        self.X, self.y, self.indices, self.PSF = X, y, indices, PSF
-        Q, W, val_obs = _build_portfolio(X, y, indices, metad)
-        self.Q, self.W, self.val_obs = Q, W, val_obs
+        # Store data
+        self.X = X
+        self.y = y
+        self.indices = indices
+        self.PSF = PSF
+
+        Q, W, val_obs = _build_portfolio(
+            X,
+            y,
+            indices,
+            metad,
+            quiet=quiet,
+        )
+
+        self.Q = Q
+        self.W = W
+        self.val_obs = val_obs
         self.metad = metad
 
         # Run IPCA
@@ -225,16 +246,11 @@ class InstrumentedPCA(BaseEstimator):
 
         # Store estimates
         if self.PSFcase:
-            date_ln = len(metad["dates"])
-            if self.intercept and self.has_PSF:
-                PSF = np.concatenate((PSF, np.ones((1, date_ln))),
-                                     axis=0)
-            elif self.intercept:
-                PSF = np.ones((1, date_ln))
+            # PSF already contains the intercept when requested.
             if Factors is not None:
                 Factors = np.concatenate((Factors, PSF), axis=0)
             else:
-                Factors = PSF
+                Factors = PSF.copy()
 
         self.Gamma, self.Factors = Gamma, Factors
 
@@ -327,9 +343,30 @@ class InstrumentedPCA(BaseEstimator):
                               'portfolio'. Regularized estimation is only \
                               implemented for 'panel' data_type currently")
 
-        # init alphas
+        # Initialize regularization parameters
         if alpha_l is None:
-            alpha_l = np.linspace(0.0, 1., 100)
+            alpha_l = np.linspace(0.0, 1.0, 100)
+        else:
+            alpha_l = np.asarray(
+                tuple(alpha_l),
+                dtype=np.float64,
+            )
+
+            if alpha_l.ndim != 1 or alpha_l.size == 0:
+                raise ValueError(
+                    "alpha_l must be a non-empty "
+                    "one-dimensional sequence."
+                )
+
+            if not np.isfinite(alpha_l).all():
+                raise ValueError(
+                    "alpha_l must contain finite values."
+                )
+
+            if np.any(alpha_l < 0.0):
+                raise ValueError(
+                    "Regularization parameters must be non-negative."
+                )
 
         # run cross-validation
         if n_jobs > 1:
@@ -426,47 +463,96 @@ class InstrumentedPCA(BaseEstimator):
         """
 
         if data_type == "panel":
+            original_index = None
 
             if X is None:
-                X, indices, metad = self.X, self.indices, self.metad
-            else:
-                X, y, indices, metad = _prep_input(X, None, indices)
-            N, L, T = metad["N"], metad["L"], metad["T"]
+                X = self.X
+                indices = self.indices
+                metad = self.metad
 
-            pred = self.predict_panel(X, indices, T, mean_factor)
+            else:
+                if isinstance(X, pd.DataFrame):
+                    original_index = X.index
+                elif isinstance(indices, pd.MultiIndex):
+                    original_index = indices
+
+                X, _, indices, metad = _prep_input(
+                    X,
+                    indices=indices,
+                    drop_missing=False,
+                )
+
+            pred = self.predict_panel(
+                X,
+                indices,
+                metad["T"],
+                mean_factor,
+            )
 
             if label_ind:
-                pred = pd.DataFrame(pred, columns=["yhat"])
-                ind = pd.DataFrame(indices, columns=["ids", "dates"])
-                pred = pd.concat([ind, pred]).set_index(["ids", "dates"])
+                if original_index is None:
+                    original_index = pd.MultiIndex.from_arrays(
+                        [
+                            metad["ids"][indices[:, 0]],
+                            metad["dates"][indices[:, 1]],
+                        ],
+                        names=metad["index_names"],
+                    )
+
+                pred = pd.DataFrame(
+                    {"yhat": pred},
+                    index=original_index,
+                )
 
         elif data_type == "portfolio":
+            metad = self.metad
 
-            if W is not None:
-                L = W.shape[0]
-                T = W.shape[2]
-            elif X is not None:
-                X, y, indices, metad = _prep_input(X, None, indices)
-                Q, W, val_obs = _build_portfolio(X, None, indices, metad)
-                L = W.shape[0]
-                T = W.shape[2]
-            elif hasattr(self, "W"):
-                W = self.W
-                L = W.shape[0]
-                T = W.shape[2]
-            else:
-                X, indices, metad = self.X, self.indices, self.metad
-                N, L, T = metad["N"], metad["L"], metad["T"]
-                Q, W, val_obs = _build_portfolio(X, None, indices, metad)
+            if W is None:
+                if X is not None:
+                    X, _, indices, metad = _prep_input(
+                        X,
+                        indices=indices,
+                    )
 
-            pred = self.predict_portfolio(W, L, T, mean_factor)
+                    _, W, _ = _build_portfolio(
+                        X,
+                        None,
+                        indices,
+                        metad,
+                    )
+
+                elif hasattr(self, "W"):
+                    W = self.W
+
+                else:
+                    _, W, _ = _build_portfolio(
+                        self.X,
+                        None,
+                        self.indices,
+                        metad,
+                    )
+
+            L = W.shape[0]
+            T = W.shape[2]
+
+            pred = self.predict_portfolio(
+                W,
+                L,
+                T,
+                mean_factor,
+            )
 
             if label_ind:
-                pred = pd.DataFrame(pred, index=metad["chars"],
-                                    columns=metad["dates"])
+                pred = pd.DataFrame(
+                    pred,
+                    index=metad["chars"],
+                    columns=metad["dates"],
+                )
 
         else:
-            raise ValueError("Unsupported data_type: %s" % data_type)
+            raise ValueError(
+                "Unsupported data_type: %s" % data_type
+            )
 
         return pred
 
@@ -507,20 +593,39 @@ class InstrumentedPCA(BaseEstimator):
             A nan will be returned if there is missing chars information.
         """
 
-        mean_Factors = np.mean(self.Factors, axis=1).reshape((-1, 1))
+        if not mean_factor and T != self.Factors.shape[1]:
+            raise ValueError(
+                "If mean_factor isn't used date shape must "
+                "align with Factors shape"
+            )
+
+        valid = ~np.isnan(X).any(axis=1)
+
+        ypred = np.full(
+            X.shape[0],
+            np.nan,
+            dtype=np.float64,
+        )
 
         if mean_factor:
-            ypred = np.squeeze(X.dot(self.Gamma)\
-                .dot(mean_Factors))
-        elif T != self.Factors.shape[1]:
-            raise ValueError("If mean_factor isn't used date shape must align\
-                              with Factors shape")
+            mean_factors = self.Factors.mean(axis=1)
+
+            ypred[valid] = (
+                X[valid]
+                @ self.Gamma
+                @ mean_factors
+            )
+
         else:
-            ypred = np.full((X.shape[0]), np.nan)
             for t in range(T):
-                ix = (indices[:, 1] == t)
-                ypred[ix] = np.squeeze(X[ix, :].dot(self.Gamma)\
-                    .dot(self.Factors[:, t]))
+                rows = valid & (indices[:, 1] == t)
+
+                ypred[rows] = (
+                    X[rows]
+                    @ self.Gamma
+                    @ self.Factors[:, t]
+                )
+
         return ypred
 
 
@@ -663,8 +768,23 @@ class InstrumentedPCA(BaseEstimator):
             return r2_score(Q, Qhat)
 
         else:
-            return ValueError("Unsupported data_type: %s" % data_type)
+            raise ValueError(
+                "Unsupported data_type: %s" % data_type
+            )
 
+    def _validate_bootstrap(self):
+        """Validate common requirements for bootstrap inference."""
+
+        if not hasattr(self, "Gamma") or not hasattr(self, "Factors"):
+            raise ValueError(
+                "Bootstrap can only be run on a fitted model."
+            )
+
+        if self.alpha > 0.0:
+            raise ValueError(
+                "Bootstrap currently not supported for "
+                "regularized estimation."
+            )
 
     def BS_Walpha(self, ndraws=1000, n_jobs=1, backend='loky'):
         """
@@ -690,16 +810,12 @@ class InstrumentedPCA(BaseEstimator):
             P-value from the hypothesis test H0: Gamma_alpha=0
         """
 
-        if self.alpha > 0.:
-            raise ValueError("Bootstrap currently not supported for\
-                              regularized estimation.")
+        self._validate_bootstrap()
 
         if not self.intercept:
-            raise ValueError('Need to fit model with intercept first.')
-
-        # fail if model isn't estimated
-        if not hasattr(self, "Q"):
-            raise ValueError("Bootstrap can only be run on fitted model.")
+            raise ValueError(
+                "Need to fit model with intercept first."
+            )
 
         N, L, T = self.metad["N"], self.metad["L"], self.metad["T"]
 
@@ -752,16 +868,13 @@ class InstrumentedPCA(BaseEstimator):
             P-value from the hypothesis test H0: Gamma_alpha=0
         """
 
-        if self.alpha > 0.:
-            raise ValueError("Bootstrap currently not supported for\
-                              regularized estimation.")
+        self._validate_bootstrap()
 
         if self.PSFcase:
-            raise ValueError('Need to fit model without intercept first.')
-
-        # fail if model isn't estimated
-        if not hasattr(self, "Q"):
-            raise ValueError("Bootstrap can only be run on fitted model.")
+            raise ValueError(
+                "Need to fit model without intercept "
+                "or pre-specified factors first."
+            )
 
         N, L, T = self.metad["N"], self.metad["L"], self.metad["T"]
 
@@ -805,25 +918,22 @@ class InstrumentedPCA(BaseEstimator):
             P-value from the hypothesis test H0: Gamma_delta=0
         """
 
-        if self.alpha > 0.:
-            raise ValueError("Bootstrap currently not supported for\
-                              regularized estimation.")
+        self._validate_bootstrap()
 
         if self.intercept:
-            raise ValueError('Need to fit model without intercept first.')
+            raise ValueError(
+                "Need to fit model without intercept first."
+            )
 
-        if not self.PSFcase:
-            raise ValueError('Need to fit model with one PSF first.')
+        if not self.has_PSF:
+            raise ValueError(
+                "Need to fit model with one PSF first."
+            )
 
-        K_PSF, _ = np.shape(self.PSF)
-
-        if K_PSF > 1:
-            raise ValueError('Not implemented for more than one PSF yet.')
-
-
-        # fail if model isn't estimated
-        if not hasattr(self, "Q"):
-            raise ValueError("Bootstrap can only be run on fitted model.")
+        if np.shape(self.PSF)[0] > 1:
+            raise ValueError(
+                "Not implemented for more than one PSF yet."
+            )
 
         N, L, T = self.metad["N"], self.metad["L"], self.metad["T"]
 
@@ -895,20 +1005,58 @@ class InstrumentedPCA(BaseEstimator):
             characteristics information.
         """
 
-        X, y, indices, metad = _prep_input(X, y, indices)
-        N, L, T = metad["N"], metad["L"], metad["T"]
-        ypred = np.full((N), np.nan)
+        X, y, indices, metad = _prep_input(
+            X,
+            y,
+            indices,
+            drop_missing=False,
+        )
 
-        # Compute realized factor returns
-        Numer = self.Gamma.T.dot(X.T).dot(y)
-        Denom = self.Gamma.T.dot(X.T).dot(X).dot(self.Gamma)
-        Factor_OOS = np.linalg.solve(Denom, Numer.reshape((-1, 1)))
+        if metad["T"] != 1:
+            raise ValueError(
+                "Out-of-sample prediction requires observations "
+                "from a single date."
+            )
 
         if mean_factor:
-            ypred = np.squeeze(X.dot(self.Gamma)\
-                    .dot(np.mean(self.Factors, axis=1).reshape((-1, 1))))
-        else:
-            ypred = np.diag(X.dot(self.Gamma).dot(Factor_OOS))
+            return self.predict_panel(
+                X,
+                indices,
+                metad["T"],
+                mean_factor=True,
+            )
+
+        if y is None:
+            raise ValueError(
+                "y is required to estimate realized "
+                "out-of-sample factors."
+            )
+
+        valid = (
+            ~np.isnan(X).any(axis=1)
+            & ~np.isnan(y)
+        )
+
+        ypred = np.full(
+            X.shape[0],
+            np.nan,
+            dtype=np.float64,
+        )
+
+        if not np.any(valid):
+            return ypred
+
+        exposures = X[valid] @ self.Gamma
+
+        numerator = exposures.T @ y[valid]
+        denominator = exposures.T @ exposures
+
+        factors_oos = np.linalg.solve(
+            denominator,
+            numerator,
+        )
+
+        ypred[valid] = exposures @ factors_oos
 
         return ypred
 
@@ -1003,34 +1151,55 @@ class InstrumentedPCA(BaseEstimator):
         if Gamma is not None:
             Gamma_Old = Gamma
         if Factors is not None:
-            Factors_Old = Factors
+            Factor_Old = Factors
 
         # Estimation Step
-        tol_current = 1
+        if (
+            not isinstance(self.max_iter, (int, np.integer))
+            or self.max_iter < 1
+        ):
+            raise ValueError("max_iter must be a positive integer.")
 
-        iter = 0
+        for step in range(self.max_iter):
+            Gamma_New, Factor_New = ALS_fit(
+                Gamma_Old,
+                *ALS_inputs,
+                PSF=PSF,
+                **kwargs,
+            )
 
-        while((iter <= self.max_iter) and (tol_current > self.iter_tol)):
+            tol_current = np.max(
+                np.abs(Gamma_New - Gamma_Old)
+            )
 
-            Gamma_New, Factor_New = ALS_fit(Gamma_Old, *ALS_inputs,
-                                            PSF=PSF, **kwargs)
+            if not self.PSFcase:
+                tol_current_F = np.max(
+                    np.abs(Factor_New - Factor_Old)
+                )
 
-            if self.PSFcase:
-                tol_current = np.max(np.abs(Gamma_New - Gamma_Old))
-            else:
-                tol_current_G = np.max(np.abs(Gamma_New - Gamma_Old))
-                tol_current_F = np.max(np.abs(Factor_New - Factor_Old))
-                tol_current = max(tol_current_G, tol_current_F)
+                tol_current = max(
+                    tol_current,
+                    tol_current_F,
+                )
 
-            # Update factors and loadings
             Factor_Old, Gamma_Old = Factor_New, Gamma_New
 
-            iter += 1
             if not quiet:
-                print('Step', iter, '- Aggregate Update:', tol_current)
+                print(
+                    'Step',
+                    step + 1,
+                    '- Aggregate Update:',
+                    tol_current,
+                )
 
-        if not quiet:
-            print('-- Convergence Reached --')
+            if tol_current <= self.iter_tol:
+                if not quiet:
+                    print('-- Convergence Reached --')
+
+                break
+        else:
+            if not quiet:
+                print('-- Maximum Iterations Reached --')
 
         return Gamma_New, Factor_New
 
@@ -1079,11 +1248,21 @@ class InstrumentedPCA(BaseEstimator):
             # observed factors+latent factors case
             else:
                 if self.n_jobs > 1:
-                    F_New = Parallel(n_jobs=n_jobs, backend=backend)(
-                                delayed(_Ft_fit_PSF_portfolio)(
-                                    Gamma_Old, W[:,:,t], Q[:,t], PSF[:,t],
-                                    K, Ktilde)
-                                for t in range(T))
+                    F_New = Parallel(
+                        n_jobs=self.n_jobs,
+                        backend=self.backend,
+                    )(
+                        delayed(_Ft_fit_PSF_portfolio)(
+                            Gamma_Old,
+                            W[:, :, t],
+                            Q[:, t],
+                            PSF[:, t],
+                            K,
+                            Ktilde,
+                        )
+                        for t in range(T)
+                    )
+
                     F_New = np.stack(F_New, axis=1)
 
                 else:
@@ -1104,7 +1283,14 @@ class InstrumentedPCA(BaseEstimator):
         # condition checks
 
         if K > 0:
-            # Enforce Orthogonality in Gamma_alpha and Gamma_beta
+            if PSF is not None:
+                Gamma_New[:, K:], F_New = _orthogonalize_psf(
+                    Gamma_New[:, :K],
+                    Gamma_New[:, K:],
+                    F_New,
+                    PSF,
+                )
+
             R1 = _numba_chol(Gamma_New[:, :K].T.dot(Gamma_New[:, :K])).T
             R2, _, _ = _numba_svd(R1.dot(F_New).dot(F_New.T).dot(R1.T))
             Gamma_New[:, :K] = _numba_lstsq(Gamma_New[:, :K].T,
@@ -1116,15 +1302,6 @@ class InstrumentedPCA(BaseEstimator):
             sg[sg == 0] = 1
             Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
             F_New = np.multiply(F_New, sg)
-
-            if PSF is not None:
-                Gamma_New[:, K:] = (np.identity(Gamma_New.shape[0]) - Gamma_New[:, :K].dot(Gamma_New[:, :K].T)).dot(Gamma_New[:, K:])
-                F_New += Gamma_New[:, :K].T.dot(Gamma_New[:, K:]).dot(PSF)
-
-                sg = np.sign(np.mean(F_New, axis=1)).reshape((-1, 1))
-                sg[sg == 0] = 1
-                Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
-                F_New = np.multiply(F_New, sg)
 
         return Gamma_New, F_New
 
@@ -1176,11 +1353,21 @@ class InstrumentedPCA(BaseEstimator):
             # observed factors+latent factors case
             else:
                 if self.n_jobs > 1:
-                    F_New = Parallel(n_jobs=n_jobs, backend=backend)(
-                                delayed(_Ft_fit_PSF_panel)(
-                                    Gamma_Old, X[tind,:], y[tind],
-                                    PSF[:,t], K, Ktilde)
-                                for t, tind in enumerate(Tind))
+                    F_New = Parallel(
+                        n_jobs=self.n_jobs,
+                        backend=self.backend,
+                    )(
+                        delayed(_Ft_fit_PSF_panel)(
+                            Gamma_Old,
+                            X[tind, :],
+                            y[tind],
+                            PSF[:, t],
+                            K,
+                            Ktilde,
+                        )
+                        for t, tind in enumerate(Tind)
+                    )
+
                     F_New = np.stack(F_New, axis=1)
 
                 else:
@@ -1200,7 +1387,14 @@ class InstrumentedPCA(BaseEstimator):
         # condition checks
 
         if K > 0:
-            # Enforce Orthogonality in Gamma_alpha and Gamma_beta
+            if PSF is not None:
+                Gamma_New[:, K:], F_New = _orthogonalize_psf(
+                    Gamma_New[:, :K],
+                    Gamma_New[:, K:],
+                    F_New,
+                    PSF,
+                )
+
             R1 = _numba_chol(Gamma_New[:, :K].T.dot(Gamma_New[:, :K])).T
             R2, _, _ = _numba_svd(R1.dot(F_New).dot(F_New.T).dot(R1.T))
             Gamma_New[:, :K] = _numba_lstsq(Gamma_New[:, :K].T,
@@ -1213,19 +1407,24 @@ class InstrumentedPCA(BaseEstimator):
             Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
             F_New = np.multiply(F_New, sg)
 
-            if PSF is not None:
-                Gamma_New[:, K:] = (np.identity(Gamma_New.shape[0]) - Gamma_New[:, :K].dot(Gamma_New[:, :K].T)).dot(Gamma_New[:, K:])
-                F_New += Gamma_New[:, :K].T.dot(Gamma_New[:, K:]).dot(PSF)
-
-                sg = np.sign(np.mean(F_New, axis=1)).reshape((-1, 1))
-                sg[sg == 0] = 1
-                Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
-                F_New = np.multiply(F_New, sg)
-
         return Gamma_New, F_New
 
+def _orthogonalize_psf(gamma_latent, gamma_observed, F, PSF):
+    """
+    Orthogonalize observed-factor loadings against latent-factor
+    loadings while preserving fitted coefficients.
+    """
+    transfer = _numba_lstsq(
+        gamma_latent,
+        gamma_observed,
+    )[0]
 
-def _prep_input(X, y=None, indices=None):
+    return (
+        gamma_observed - gamma_latent @ transfer,
+        F + transfer @ PSF,
+    )
+
+def _prep_input(X, y=None, indices=None, *, drop_missing=True):
     """handle mapping from different inputs type to consistent internal data
 
     Parameters
@@ -1254,6 +1453,10 @@ def _prep_input(X, y=None, indices=None):
         The panel may be unbalanced. The number of unique entities is
         n_samples, the number of unique dates is T, and the number of
         characteristics used as instruments is L.
+
+    drop_missing : bool, default=True
+        Remove observations containing missing characteristics.
+        Disable during panel prediction to preserve input row positions.
 
     Returns
     -------
@@ -1341,25 +1544,43 @@ def _prep_input(X, y=None, indices=None):
         raw_ids = indices[:, 0]
         raw_dates = indices[:, 1]
 
-    non_nan_ind = ~np.isnan(X).any(axis=1)
+    index_names = (
+        tuple(indices.names)
+        if isinstance(indices, pd.MultiIndex)
+        else ("ids", "dates")
+    )
 
-    X = X[non_nan_ind]
-    if y is not None:
-        y = y[non_nan_ind]
+    if drop_missing:
+        valid = ~np.isnan(X).any(axis=1)
+
+        X = X[valid]
+
+        if y is not None:
+            y = y[valid]
+
+        raw_ids = raw_ids[valid]
+        raw_dates = raw_dates[valid]
 
     ids, id_codes = np.unique(
-        raw_ids[non_nan_ind], return_inverse=True
-    )
-    dates, date_codes = np.unique(
-        raw_dates[non_nan_ind], return_inverse=True
+        raw_ids,
+        return_inverse=True,
     )
 
-    indices = np.column_stack((id_codes, date_codes))
+    dates, date_codes = np.unique(
+        raw_dates,
+        return_inverse=True,
+    )
+
+    indices = np.column_stack((
+        id_codes,
+        date_codes,
+    ))
 
     metad = {
         "dates": dates,
         "ids": ids,
         "chars": chars,
+        "index_names": index_names,
         "T": len(dates),
         "N": len(ids),
         "L": len(chars),
@@ -1368,92 +1589,113 @@ def _prep_input(X, y=None, indices=None):
     return X, y, indices, metad
 
 
-def _build_portfolio(X, y, indices, metad):
-    """ Converts a stacked panel of data where each row corresponds to an
-    observation (i, t) into a tensor of dimensions (N, L, T) where N is the
-    number of unique entities, L is the number of characteristics and T is
-    the number of unique dates
+def _build_portfolio(X, y, indices, metad, *, quiet=False):
+    """
+    Construct characteristic-weighted portfolios for each time period.
 
     Parameters
     ----------
-    X :  numpy array
-        matrix of characteristics where each row corresponds to a
-        entity-time pair in indices.  The number of characteristics
-        (columns here) used as instruments is L.
+    X : numpy array
+        Matrix of characteristics with one row per entity-time pair.
 
     y : numpy array, optional
-        dependent variable where indices correspond to those in X
-
-        If None, we just build the portfolio info for ind vars
+        Dependent variable corresponding to each row of X.
+        If None, only portfolio weights and observation counts
+        are calculated.
 
     indices : numpy array
-        array containing the panel indices.  Should consist of two
-        columns:
-
-        - Column 1: entity id (i)
-        - Column 2: time index (t)
-
-        The panel may be unbalanced. The number of unique entities is
-        n_samples, the number of unique dates is T, and the number of
-        characteristics used as instruments is L.
+        Two-column array containing encoded entity and time indices.
 
     metad : dict
-        dictionary containing metadata
+        Dictionary containing panel dimensions and metadata.
+
+    quiet : bool, default=False
+        Suppress panel dimension messages and progress reporting.
 
     Returns
     -------
-    Q: array-like, optional
-        matrix of dimensions (L, T), containing the characteristics
-        weighted portfolios
+    Q : numpy array or None
+        Characteristic-weighted portfolios of dimension (L, T).
 
-    W: array-like, optional
-        matrix of dimension (L, L, T)
+    W : numpy array
+        Portfolio weight matrices of dimension (L, L, T).
 
-    val_obs: array-like
-        matrix of dimension (T), containting the number of non missing
-        observations at each point in time
+    val_obs : numpy array
+        Number of valid observations in each time period.
     """
 
     N, L, T = metad["N"], metad["L"], metad["T"]
 
-    print('The panel dimensions are:')
-    print('n_samples:', N, ', L:', L, ', T:', T)
+    if not quiet:
+        print("The panel dimensions are:")
+        print("n_samples:", N, ", L:", L, ", T:", T)
 
-    Q = np.full((L, T), np.nan) if y is not None else None
+    Q = (
+        np.full((L, T), np.nan)
+        if y is not None
+        else None
+    )
+
     W = np.full((L, L, T), np.nan)
     val_obs = np.full(T, np.nan)
 
-    for t in trange(T):
+    for t in trange(T, disable=quiet):
         ixt = indices[:, 1] == t
+
         X_t = X[ixt, :]
         val_obs[t] = X_t.shape[0]
 
         if y is not None:
-            Q[:, t] = X_t.T.dot(y[ixt]) / val_obs[t]
+            Q[:, t] = (
+                X_t.T @ y[ixt]
+            ) / val_obs[t]
 
-        W[:, :, t] = X_t.T.dot(X_t) / val_obs[t]
+        W[:, :, t] = (
+            X_t.T @ X_t
+        ) / val_obs[t]
 
     return Q, W, val_obs
 
-
 def _Ft_fit_portfolio(Gamma_Old, W_t, Q_t):
-    """helper func to parallelize F ALS fit"""
+    """Estimate the latent factor vector for one portfolio period."""
 
-    m1 = Gamma_Old.T.dot(W_t).dot(Gamma_Old)
-    m2 = Gamma_Old.T.dot(Q_t)
+    m1 = Gamma_Old.T @ W_t @ Gamma_Old
+    m2 = Gamma_Old.T @ Q_t
 
-    return np.squeeze(_numba_solve(m1, m2.reshape((-1, 1))))
+    return _numba_solve(
+        m1,
+        m2.reshape(-1, 1),
+    )[:, 0]
 
 
-def _Ft_fit_PSF_portfolio(Gamma_Old, W_t, Q_t, PSF_t, K, Ktilde):
-    """helper func to parallelize F ALS fit with observed factors"""
+def _Ft_fit_PSF_portfolio(
+    Gamma_Old,
+    W_t,
+    Q_t,
+    PSF_t,
+    K,
+    Ktilde,
+):
+    """Estimate latent factors conditional on observed factors."""
 
-    m1 = Gamma_Old[:,:K].T.dot(W_t).dot(Gamma_Old[:,:K])
-    m2 = Gamma_Old[:,:K].T.dot(Q_t)
-    m2 -= Gamma_Old[:,:K].T.dot(W_t).dot(Gamma_Old[:,K:Ktilde]).dot(PSF_t)
+    gamma_latent = Gamma_Old[:, :K]
+    gamma_observed = Gamma_Old[:, K:Ktilde]
 
-    return np.squeeze(_numba_solve(m1, m2.reshape((-1, 1))))
+    m1 = gamma_latent.T @ W_t @ gamma_latent
 
+    m2 = gamma_latent.T @ Q_t
+
+    m2 -= (
+        gamma_latent.T
+        @ W_t
+        @ gamma_observed
+        @ PSF_t
+    )
+
+    return _numba_solve(
+        m1,
+        m2.reshape(-1, 1),
+    )[:, 0]
 
 def _Ft_fit_panel(Gamma_Old, X_t, y_t):
     """fits F_t using panel data"""
@@ -1540,7 +1782,19 @@ def _Gamma_fit_panel(F_New, X, y, indices, PSF, L, Ktilde, alpha, l1_ratio,
 
     # elastic net fit
     if alpha:
-        mod = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, **kwargs)
+        if kwargs.pop("fit_intercept", False):
+            raise ValueError(
+                "fit_intercept=True is not supported for ElasticNet. "
+                "Use InstrumentedPCA(intercept=True) for an IPCA intercept."
+            )
+
+        mod = ElasticNet(
+            alpha=alpha,
+            l1_ratio=l1_ratio,
+            fit_intercept=False,
+            **kwargs,
+        )
+
         mod.fit(ZkF, y)
         gamma = mod.coef_
 
@@ -1634,98 +1888,98 @@ def _fit_cv(model, X, y, indices, PSF, n_splits, split_method, alpha,
     return np.array(mse_l)
 
 
-def _BS_Walpha_sub(model, n, d):
-    L, T = model.metad["L"], model.metad["T"]
-    Q_b = np.full((L, T), np.nan)
-    np.random.seed(n)
+def _bootstrap_refit(model, n, d, gamma_null, factors):
+    """
+    Re-estimate IPCA for one bootstrap draw under the null hypothesis.
 
-    # Re-estimate unrestricted model
+    Each draw uses an independent random generator to preserve the
+    caller's global random state.
+    """
+    rng = np.random.RandomState(n)
+
+    T = d.shape[1]
+    Q_b = np.empty_like(d)
+
     Gamma = None
+
     while Gamma is None:
+        for t in range(T):
+            multiplier = rng.standard_t(5)
+            residual = d[:, rng.randint(T)]
+
+            Q_b[:, t] = (
+                model.W[:, :, t]
+                @ gamma_null
+                @ factors[:, t]
+                + multiplier * residual
+            )
+
         try:
-            for t in range(T):
-                d_temp = np.random.standard_t(5)
-                d_temp *= d[:,np.random.randint(0,high=T)]
-                Q_b[:, t] = model.W[:, :, t].dot(model.Gamma[:, :-1])\
-                    .dot(model.Factors[:-1, t]) + d_temp
-            Gamma, Factors = model._fit_ipca(Q=Q_b, W=model.W,
-                                             val_obs=model.val_obs,
-                                             PSF=model.PSF, quiet=True,
-                                             data_type="portfolio")
+            Gamma, _ = model._fit_ipca(
+                Q=Q_b,
+                W=model.W,
+                val_obs=model.val_obs,
+                PSF=model.PSF,
+                quiet=True,
+                data_type="portfolio",
+            )
+
         except np.linalg.LinAlgError:
-            warnings.warn("Encountered singularity in bootstrap iteration.\
-                           Observation discarded.")
-            pass
+            warnings.warn(
+                "Encountered singularity in bootstrap iteration. "
+                "Observation discarded.",
+                stacklevel=2,
+            )
+
+    return Gamma
 
 
-    # Compute and store Walpha_b
-    Walpha_b = Gamma[:, -1].T.dot(Gamma[:, -1])
+def _BS_Walpha_sub(model, n, d):
+    """Bootstrap statistic under the zero-intercept null hypothesis."""
 
-    return Walpha_b
+    Gamma = _bootstrap_refit(
+        model,
+        n,
+        d,
+        model.Gamma[:, :-1],
+        model.Factors[:-1, :],
+    )
+
+    return Gamma[:, -1] @ Gamma[:, -1]
 
 
 def _BS_Wbeta_sub(model, n, d, l):
-    L, T = model.metad["L"], model.metad["T"]
-    Q_b = np.full((L, T), np.nan)
-    np.random.seed(n)
-    #Modify Gamma_beta such that its l-th row is zero
-    Gamma_beta_l = np.copy(model.Gamma)
-    Gamma_beta_l[l, :] = 0
+    """Bootstrap statistic under the zero-characteristic-loading null."""
 
-    Gamma = None
-    while Gamma is None:
-        try:
-            for t in range(T):
-                d_temp = np.random.standard_t(5)
-                d_temp *= d[:,np.random.randint(0,high=T)]
-                Q_b[:, t] = model.W[:, :, t].dot(Gamma_beta_l)\
-                    .dot(model.Factors[:, t]) + d_temp
-            Gamma, Factors = model._fit_ipca(Q=Q_b, W=model.W,
-                                             val_obs=model.val_obs,
-                                             PSF=model.PSF, quiet=True,
-                                             data_type="portfolio")
+    gamma_null = model.Gamma.copy()
+    gamma_null[l, :] = 0.0
 
-        except np.linalg.LinAlgError:
-            warnings.warn("Encountered singularity in bootstrap iteration.\
-                           Observation discarded.")
-            pass
+    Gamma = _bootstrap_refit(
+        model,
+        n,
+        d,
+        gamma_null,
+        model.Factors,
+    )
 
-    # Compute and store Walpha_b
-    Wbeta_l_b = Gamma[l, :].dot(Gamma[l, :].T)
-    Wbeta_l_b = np.trace(Wbeta_l_b)
-    return Wbeta_l_b
+    return np.sum(np.square(Gamma[l, :]))
+
 
 def _BS_Wdelta_sub(model, n, d):
-        L, T = model.metad["L"], model.metad["T"]
-        Q_b = np.full((L, T), np.nan)
-        np.random.seed(n)
+    """Bootstrap statistic under the zero-PSF-loading null hypothesis."""
 
-        #Modify Gamma_delta such that its last row for the PSF is zero
-        Gamma_delta = np.copy(model.Gamma)
-        Gamma_delta[:, -1] = 0
+    gamma_null = model.Gamma.copy()
+    gamma_null[:, -1] = 0.0
 
-        Gamma = None
-        while Gamma is None:
-            try:
-                for t in range(T):
-                    d_temp = np.random.standard_t(5)
-                    d_temp *= d[:,np.random.randint(0,high=T)]
-                    Q_b[:, t] = model.W[:, :, t].dot(Gamma_delta)\
-                        .dot(model.Factors[:, t]) + d_temp
-                Gamma, Factors = model._fit_ipca(Q=Q_b, W=model.W,
-                                                 val_obs=model.val_obs,
-                                                 PSF=model.PSF, quiet=True,
-                                                 data_type="portfolio")
+    Gamma = _bootstrap_refit(
+        model,
+        n,
+        d,
+        gamma_null,
+        model.Factors,
+    )
 
-            except np.linalg.LinAlgError:
-                warnings.warn("Encountered singularity in bootstrap iteration.\
-                               Observation discarded.")
-                pass
-
-        # Compute and store Wdelta_b
-        Wdelta_b = Gamma[:, -1].T.dot(Gamma[:, -1])
-        return Wdelta_b
-
+    return Gamma[:, -1] @ Gamma[:, -1]
 
 @jit(nopython=True)
 def _numba_solve(m1, m2):

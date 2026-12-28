@@ -6,14 +6,18 @@ This is a Python implementation of the Instrumtented Principal Components Analys
 
 ## Usage
 
-Exemplary use of the ipca package. The data is the seminal Grunfeld data set as provided on [statsmodels](http://www.statsmodels.org). Note, the `fit` method
-takes a panel of data, `X`, with the following columns:
+The following example uses the Grunfeld dataset provided by statsmodels.
 
-1. entity id (numeric)
-2. time (numeric)
-3. and following columns contain characteristics.
+The `fit` method accepts:
 
-as well as a series of dependent variables, `y`, of the same length as `X`.
+- `X`: A matrix of characteristics, with one row per entity-time pair.
+- `y`: A dependent variable containing one value per row of `X`.
+
+For pandas inputs, `X` and `y` should share a two-level MultiIndex
+representing entity and time, respectively.
+
+For NumPy inputs, supply a separate two-column `indices` array
+containing entity and time identifiers.
 
 ```python
 import numpy as np
@@ -38,6 +42,30 @@ regr = regr.fit(X=X, y=y)
 Gamma, Factors = regr.get_factors(label_ind=True)
 ```
 
+## Regularization
+
+IPCA uses unregularized estimation by default (`alpha=0`).
+
+Regularization is enabled by setting `alpha` to a positive value.
+The `l1_ratio` parameter determines the type of penalty:
+
+- `l1_ratio=1.0`: Lasso (L1)
+- `l1_ratio=0.0`: Ridge-type (L2)
+- `0 < l1_ratio < 1`: Elastic Net
+
+Regularized estimation automatically uses panel data.
+
+### Intercept handling
+
+Use `intercept=True` in the `InstrumentedPCA` constructor to include
+a constant factor with characteristic-dependent loadings.
+
+Regularized estimation does not support a separate Elastic Net scalar
+intercept. Passing `fit_intercept=True` to `fit` raises a `ValueError`
+when regularization is enabled.
+
+Bootstrap inference is currently unsupported for regularized models.
+
 ## Installing
 
 The latest release can be installed using pip
@@ -56,8 +84,6 @@ python setup.py install
 
 ## Documenation
 The lastest documenation is published [HERE](https://bkelly-lab.github.io/ipca/).
-
-## Requirements
 
 ### Running
 
@@ -78,6 +104,12 @@ is possible that older versions work.
 * scikit-learn (0.24+)
 * pytest (4.3+)
 * statsmodels (0.11+)
+
+Run the complete test suite from the repository root:
+
+```bash
+python -m pytest -q
+```
 
 ## Acknowledgements
 The implementation is inspired by the MATLAB code for IPCA made available on [Seth Pruitt's](https://sethpruitt.net/research/) website.

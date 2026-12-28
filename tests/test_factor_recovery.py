@@ -263,3 +263,92 @@ def test_single_als_update(
         atol=1e-7,
         rtol=1e-7,
     )
+
+@pytest.mark.parametrize("data_type", ["panel", "portfolio"])
+@pytest.mark.parametrize(
+    "intercept, n_observed",
+    [
+        (True, 0),
+        (False, 1),
+        (True, 1),
+    ],
+)
+def test_single_als_update_with_fixed_factors(
+    make_panel,
+    estimator,
+    data_type,
+    intercept,
+    n_observed,
+):
+    n_factors = 2
+    n_latent = n_factors - n_observed
+
+    data = make_panel(
+        n_factors=n_factors,
+        intercept=intercept,
+    )
+
+    if n_observed:
+        psf = data.factors[n_latent:n_factors].copy()
+    else:
+        psf = None
+
+    # Introduce non-unit latent loadings and deliberate overlap
+    # without changing the model's ability to recover the data.
+    initial_gamma = data.gamma.copy()
+    initial_gamma[:, 0] *= 2.0
+    initial_gamma[:, n_latent:] += data.gamma[:, :1]
+
+    model = estimator(
+        n_factors=n_factors,
+        intercept=intercept,
+        max_iter=1,
+    ).fit(
+        data.X,
+        data.y,
+        Gamma=initial_gamma,
+        PSF=psf,
+        data_type=data_type,
+        quiet=True,
+    )
+
+    gamma, factors = model.get_factors()
+
+    gamma_latent = gamma[:, :n_latent]
+    gamma_observed = gamma[:, n_latent:]
+    latent_factors = factors[:n_latent]
+
+    assert_allclose(
+        gamma @ factors,
+        data.gamma @ data.factors,
+        atol=1e-8,
+        rtol=0.0,
+    )
+
+    assert_allclose(
+        factors[n_latent:],
+        data.factors[n_latent:],
+        atol=1e-10,
+    )
+
+    assert_allclose(
+        gamma_latent.T @ gamma_observed,
+        0.0,
+        atol=1e-8,
+    )
+
+    assert_allclose(
+        gamma_latent.T @ gamma_latent,
+        np.eye(n_latent),
+        atol=1e-8,
+    )
+
+    second_moment = latent_factors @ latent_factors.T
+
+    assert_allclose(
+        second_moment,
+        np.diag(np.diag(second_moment)),
+        atol=1e-8,
+    )
+
+    assert np.all(latent_factors.mean(axis=1) >= -1e-10)

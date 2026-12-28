@@ -203,3 +203,40 @@ def test_regularization_with_observed_and_latent_factors(
     assert np.isfinite(gamma).all()
     assert np.isfinite(factors).all()
     assert np.isfinite(model.predict()).all()
+
+def test_regularization_has_no_scalar_intercept(estimator):
+    model = estimator(
+        alpha=0.25,
+        l1_ratio=1.0,
+    ).fit(
+        X=np.ones((2, 1)),
+        y=np.array([2.0, 4.0]),
+        indices=np.array([[0, 0], [0, 1]]),
+        PSF=np.array([[1.0, 2.0]]),
+        quiet=True,
+    )
+
+    assert_allclose(
+        model.Gamma,
+        [[1.9]],
+        atol=1e-7,
+    )
+
+    assert_allclose(
+        model.predict(),
+        [1.9, 3.8],
+        atol=1e-7,
+    )
+
+
+def test_regularization_rejects_scalar_intercept(
+    panel,
+    estimator,
+):
+    with pytest.raises(ValueError, match="fit_intercept=True"):
+        estimator(alpha=0.01).fit(
+            panel.X,
+            panel.y,
+            fit_intercept=True,
+            quiet=True,
+        )

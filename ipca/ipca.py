@@ -26,7 +26,9 @@ class InstrumentedPCA(BaseEstimator):
         one factor estimated in addition to the pre-specified factor.
 
     intercept : boolean, default=False
-        Determines whether the model is estimated with or without an intercept
+        Include a constant factor with characteristic-dependent loadings.
+        Regularized estimation does not support a separate ElasticNet
+        scalar intercept (fit_intercept=True).
 
     max_iter : int, default=10000
         Maximum number of alternating least squares updates before the
@@ -1281,7 +1283,14 @@ class InstrumentedPCA(BaseEstimator):
         # condition checks
 
         if K > 0:
-            # Enforce Orthogonality in Gamma_alpha and Gamma_beta
+            if PSF is not None:
+                Gamma_New[:, K:], F_New = _orthogonalize_psf(
+                    Gamma_New[:, :K],
+                    Gamma_New[:, K:],
+                    F_New,
+                    PSF,
+                )
+
             R1 = _numba_chol(Gamma_New[:, :K].T.dot(Gamma_New[:, :K])).T
             R2, _, _ = _numba_svd(R1.dot(F_New).dot(F_New.T).dot(R1.T))
             Gamma_New[:, :K] = _numba_lstsq(Gamma_New[:, :K].T,
@@ -1293,15 +1302,6 @@ class InstrumentedPCA(BaseEstimator):
             sg[sg == 0] = 1
             Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
             F_New = np.multiply(F_New, sg)
-
-            if PSF is not None:
-                Gamma_New[:, K:] = (np.identity(Gamma_New.shape[0]) - Gamma_New[:, :K].dot(Gamma_New[:, :K].T)).dot(Gamma_New[:, K:])
-                F_New += Gamma_New[:, :K].T.dot(Gamma_New[:, K:]).dot(PSF)
-
-                sg = np.sign(np.mean(F_New, axis=1)).reshape((-1, 1))
-                sg[sg == 0] = 1
-                Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
-                F_New = np.multiply(F_New, sg)
 
         return Gamma_New, F_New
 
@@ -1387,7 +1387,14 @@ class InstrumentedPCA(BaseEstimator):
         # condition checks
 
         if K > 0:
-            # Enforce Orthogonality in Gamma_alpha and Gamma_beta
+            if PSF is not None:
+                Gamma_New[:, K:], F_New = _orthogonalize_psf(
+                    Gamma_New[:, :K],
+                    Gamma_New[:, K:],
+                    F_New,
+                    PSF,
+                )
+
             R1 = _numba_chol(Gamma_New[:, :K].T.dot(Gamma_New[:, :K])).T
             R2, _, _ = _numba_svd(R1.dot(F_New).dot(F_New.T).dot(R1.T))
             Gamma_New[:, :K] = _numba_lstsq(Gamma_New[:, :K].T,
@@ -1400,17 +1407,22 @@ class InstrumentedPCA(BaseEstimator):
             Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
             F_New = np.multiply(F_New, sg)
 
-            if PSF is not None:
-                Gamma_New[:, K:] = (np.identity(Gamma_New.shape[0]) - Gamma_New[:, :K].dot(Gamma_New[:, :K].T)).dot(Gamma_New[:, K:])
-                F_New += Gamma_New[:, :K].T.dot(Gamma_New[:, K:]).dot(PSF)
-
-                sg = np.sign(np.mean(F_New, axis=1)).reshape((-1, 1))
-                sg[sg == 0] = 1
-                Gamma_New[:, :K] = np.multiply(Gamma_New[:, :K], sg.T)
-                F_New = np.multiply(F_New, sg)
-
         return Gamma_New, F_New
 
+def _orthogonalize_psf(gamma_latent, gamma_observed, F, PSF):
+    """
+    Orthogonalize observed-factor loadings against latent-factor
+    loadings while preserving fitted coefficients.
+    """
+    transfer = _numba_lstsq(
+        gamma_latent,
+        gamma_observed,
+    )[0]
+
+    return (
+        gamma_observed - gamma_latent @ transfer,
+        F + transfer @ PSF,
+    )
 
 def _prep_input(X, y=None, indices=None, *, drop_missing=True):
     """handle mapping from different inputs type to consistent internal data
@@ -1770,7 +1782,19 @@ def _Gamma_fit_panel(F_New, X, y, indices, PSF, L, Ktilde, alpha, l1_ratio,
 
     # elastic net fit
     if alpha:
-        mod = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, **kwargs)
+        if kwargs.pop("fit_intercept", False):
+            raise ValueError(
+                "fit_intercept=True is not supported for ElasticNet. "
+                "Use InstrumentedPCA(intercept=True) for an IPCA intercept."
+            )
+
+        mod = ElasticNet(
+            alpha=alpha,
+            l1_ratio=l1_ratio,
+            fit_intercept=False,
+            **kwargs,
+        )
+
         mod.fit(ZkF, y)
         gamma = mod.coef_
 
